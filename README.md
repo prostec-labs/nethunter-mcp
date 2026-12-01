@@ -32,14 +32,22 @@ Client settings: URL `http://<phone wlan0 IP>:8765/mcp`, transport Streamable HT
 
 | Tool | What it does |
 |---|---|
-| `run(command, timeout_s=60, cwd=None)` | bash as root in Kali; waits. Returns `exit_code`, `stdout`, `stderr`. Timeout (max 600 s) kills the whole process tree and returns the output so far. |
+| `run(command, timeout_s=60, cwd=None)` | bash as root in Kali; waits up to 45 s. Finished: `exit_code`, `stdout`, `stderr`. Still running: `promoted: true`, `job_id`, output so far and `stdout_next_offset`/`stderr_next_offset`; it continues as a job. `timeout_s` (max 600) kills the whole process tree either way. |
 | `job_start(command, name=None, cwd=None)` | Same, in the background. Returns a job id at once. Survives a server restart. |
 | `job_list(limit=20)` | Jobs, newest first: `running`, `exited` (+`exit_code`) or `killed`. |
-| `job_output(job_id, offset=None, max_bytes=20000)` | Tail of the job's log, or everything since `offset` (pass back `next_offset` to follow). |
+| `job_output(job_id, offset=None, max_bytes=20000, stream=None)` | Tail of the job's log, or everything since `offset` (pass back `next_offset` to follow). A promoted `run` keeps `stream="stdout"` (default) and `"stderr"` apart. |
 | `job_stop(job_id, signal_name="TERM")` | Signal the job's process group; KILL after 5 s. |
 | `read_file(path, offset=0, max_bytes=60000)` | Read a file as text. |
 | `write_file(path, content, append=False, mode=None)` | Write a file. |
 | `status()` | Version, uptime, kernel, Kali release, interfaces, running jobs. |
+
+**Client timeout.** MCP clients give up on a tool call after about a minute (Claude Code: 60 s
+by default), and a result that arrives later is lost. So `run` never holds a call longer than
+45 s: a command still running then is promoted to a job (`kind: "run"` in `job_list`), whose
+output is on the phone and survives a Wi-Fi drop or a server restart; its `timeout_s` deadline
+is re-armed after a restart. Do not raise the client's limit (`MCP_TOOL_TIMEOUT`) instead: it
+is global to every MCP server and keeps an idle HTTP request open for the whole command.
+Before promotion a run may write 256 MB of output; past that it is killed (`output_limit`).
 
 Commands have no TTY and no stdin. Android's own binaries are at `/system/bin` inside the chroot.
 Output per stream is capped at `MAX_OUTPUT_BYTES` (first and last half kept).

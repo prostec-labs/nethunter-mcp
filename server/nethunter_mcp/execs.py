@@ -57,6 +57,25 @@ class Capture:
         return f"{head}\n[... {dropped} bytes omitted ...]\n{tail}"
 
 
+def capture_file(path, limit: int, size: int | None = None) -> Capture:
+    """A Capture of the first `size` bytes of a file (default: all of it), read head and tail
+    only, so a large spool file is never loaded whole."""
+    cap = Capture(limit)
+    try:
+        with open(path, "rb") as fh:
+            total = os.fstat(fh.fileno()).st_size if size is None else size
+            if total <= 2 * cap.half:
+                cap.feed(fh.read(total))
+            else:
+                cap.head = bytearray(fh.read(cap.half))
+                fh.seek(total - cap.half)
+                cap.tail = bytearray(fh.read(cap.half))
+                cap.total = total
+    except FileNotFoundError:
+        pass
+    return cap
+
+
 @dataclass
 class RunResult:
     exit_code: int | None

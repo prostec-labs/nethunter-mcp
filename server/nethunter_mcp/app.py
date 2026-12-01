@@ -30,6 +30,13 @@ STARTED = time.time()
 TOOL_NAMES = ("run", "job_start", "job_list", "job_output", "job_stop", "read_file", "write_file", "status")
 MAX_COMMAND = 100_000
 MAX_WRITE = 5_000_000
+# MCP clients (Claude Code: 60 s by default) give up on a tool call after about a minute, so
+# `run` answers within PROMOTE_AFTER_S: with the result, or by handing the command to the job
+# system. timeout_s stays the kill deadline either way.
+RUN_MAX_S = 600
+PROMOTE_AFTER_S = 45.0
+RUN_SPOOL_CAP = 256 * 1024 * 1024  # stdout+stderr bytes a run may write before it is promoted
+RUN_POLL_S = 0.05
 SIGNALS = {"TERM": signal.SIGTERM, "INT": signal.SIGINT, "KILL": signal.SIGKILL, "HUP": signal.SIGHUP}
 
 
@@ -62,6 +69,17 @@ def _cwd(value: Any) -> str | None:
     return str(p)
 
 
+def _file_size(p: Path) -> int:
+    try:
+        return p.stat().st_size
+    except OSError:
+        return 0
+
+
+def _spool_size(d: Path) -> int:
+    return _file_size(d / "stdout.log") + _file_size(d / "stderr.log")
+
+
 def build(cfg: Config) -> tuple[MCPServer, Jobs, AuditLog]:
     audit = AuditLog(cfg.audit_log)
     jobs = Jobs(cfg.state_dir)
@@ -70,9 +88,12 @@ def build(cfg: Config) -> tuple[MCPServer, Jobs, AuditLog]:
         version=__version__,
         instructions=(
             "Root shell on a Kali NetHunter phone (OnePlus 11), inside the Kali chroot. "
-            "Use `run` for commands that finish within a few minutes. Use `job_start` for anything "
-            "long-running or that never exits by itself (scans, captures, listeners, msfconsole "
-            "resource scripts), then poll `job_output` and end it with `job_stop`. Commands run "
+            "`run` waits at most 45 s. If the command is still running then, `run` returns "
+            "promoted=true with a job_id and the output so far, and the command continues as a "
+            "job until it exits or its timeout_s passes: follow it with `job_output` (stream "
+            "stdout or stderr, offset from stdout_next_offset/stderr_next_offset) and end it with "
+            "`job_stop`. Use `job_start` for work you know is long or never exits by itself "
+            "(scans, captures, listeners, msfconsole resource scripts). Commands run "
             "non-interactively with no TTY and no stdin: pass flags such as -y, and never start "
             "a program that waits for keyboard input. Android's own commands live under /system/bin."
         ),
@@ -82,24 +103,80 @@ def build(cfg: Config) -> tuple[MCPServer, Jobs, AuditLog]:
 
     @mcp.tool(annotations=exec_hint)
     async def run(command: str, timeout_s: int = 60, cwd: str | None = None) -> dict[str, Any]:
-        """Run a bash command as root in the Kali chroot and wait for it to finish.
+        """Run a bash command as root in the Kali chroot and wait up to 45 s for it.
 
-        Returns exit_code, stdout, stderr and duration_s. Long output keeps its first and last
-        part (truncated=true). When timeout_s (1-600) passes, the whole process tree is killed
-        and timed_out=true is returned with the output so far. For longer work use job_start."""
+        Finished in time: returns exit_code, stdout, stderr and duration_s. Long output keeps
+        its first and last part (truncated=true). When timeout_s (1-600) passes, the whole
+        process tree is killed and timed_out=true is returned with the output so far.
+        Still running at 45 s: returns promoted=true, job_id, the stdout/stderr so far and
+        stdout_next_offset/stderr_next_offset. The command keeps running as a job (killed at
+        timeout_s); follow it with job_output(job_id, offset, stream="stdout" or "stderr")."""
         command = _command(command)
-        timeout = _int(timeout_s, "timeout_s", 1, 600)
+        timeout = _int(timeout_s, "timeout_s", 1, RUN_MAX_S)
         workdir = _cwd(cwd)
         audit.write("run", "start", command=command, cwd=workdir, timeout_s=timeout)
         try:
-            result = await execs.run(command, timeout=timeout, cwd=workdir, max_output=cfg.max_output)
+            job_id, d, proc = await asyncio.to_thread(jobs.start_run, command, workdir, timeout)
         except Exception as exc:
             audit.write("run", "error", command=command, reason=f"{type(exc).__name__}: {exc}")
             raise ToolError(f"could not run command ({type(exc).__name__}: {exc})") from None
-        audit.write("run", "timeout" if result.timed_out else "ok", command=command,
-                    exit_code=result.exit_code, duration_s=round(result.duration_s, 2),
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+        promote_at = min(float(timeout), PROMOTE_AFTER_S)
+        outcome = "ok"
+        try:
+            while not (d / "rc").exists():
+                elapsed = loop.time() - t0
+                if elapsed >= timeout:
+                    outcome = "timeout"
+                    break
+                if elapsed >= promote_at:
+                    outcome = "promoted"
+                    break
+                if _spool_size(d) > RUN_SPOOL_CAP:
+                    outcome = "output_limit"
+                    break
+                await asyncio.sleep(RUN_POLL_S)
+        except asyncio.CancelledError:
+            await asyncio.to_thread(jobs.kill_run, job_id, proc)
+            jobs.discard(job_id)
+            raise
+        duration = loop.time() - t0
+
+        if outcome == "promoted":
+            sizes = {s: _file_size(d / f"{s}.log") for s in ("stdout", "stderr")}
+            info = await asyncio.to_thread(jobs.promote, job_id)
+            out = {
+                "promoted": True, "job_id": job_id, "state": info["state"],
+                "stdout": execs.capture_file(d / "stdout.log", cfg.max_output, sizes["stdout"]).text(),
+                "stderr": execs.capture_file(d / "stderr.log", cfg.max_output, sizes["stderr"]).text(),
+                "stdout_next_offset": sizes["stdout"], "stderr_next_offset": sizes["stderr"],
+                "duration_s": round(duration, 2), "timeout_s": timeout, "kill_at": info["kill_at"],
+                "hint": f"Still running after {PROMOTE_AFTER_S:.0f} s, now job {job_id}. Follow it with "
+                        "job_output(job_id, offset=stdout_next_offset, stream='stdout'); "
+                        "stderr likewise. job_stop ends it.",
+            }
+            audit.write("run", "promoted", command=command, job_id=job_id, duration_s=round(duration, 2))
+            return out
+
+        if outcome in ("timeout", "output_limit"):
+            await asyncio.to_thread(jobs.kill_run, job_id, proc)
+            exit_code: int | None = -9
+        else:
+            try:
+                exit_code = int((d / "rc").read_text().strip())
+            except (OSError, ValueError):
+                exit_code = None
+        result = execs.RunResult(exit_code, execs.capture_file(d / "stdout.log", cfg.max_output),
+                                 execs.capture_file(d / "stderr.log", cfg.max_output),
+                                 outcome == "timeout", duration)
+        jobs.discard(job_id)
+        audit.write("run", outcome, command=command, exit_code=exit_code, duration_s=round(duration, 2),
                     stdout_bytes=result.stdout.total, stderr_bytes=result.stderr.total)
-        return result.as_dict()
+        out = result.as_dict()
+        if outcome == "output_limit":
+            out["output_limit"] = True
+        return out
 
     @mcp.tool(annotations=exec_hint)
     async def job_start(command: str, name: str | None = None, cwd: str | None = None) -> dict[str, Any]:
@@ -129,13 +206,16 @@ def build(cfg: Config) -> tuple[MCPServer, Jobs, AuditLog]:
         return {"jobs": found}
 
     @mcp.tool(annotations=read_hint)
-    async def job_output(job_id: str, offset: int | None = None, max_bytes: int = 20_000) -> dict[str, Any]:
+    async def job_output(job_id: str, offset: int | None = None, max_bytes: int = 20_000,
+                         stream: str | None = None) -> dict[str, Any]:
         """Read a job's output. With no offset: the last max_bytes. To follow a job, pass the
-        next_offset from the previous call as offset; only new output comes back."""
+        next_offset from the previous call as offset; only new output comes back.
+        A job_start job has one combined output (omit stream). A promoted run keeps stdout and
+        stderr apart: stream="stdout" (default) or "stderr", each with its own offsets."""
         size = _int(max_bytes, "max_bytes", 1, cfg.max_output * 2)
         off = None if offset is None else _int(offset, "offset", 0, 2**62)
         try:
-            out = await asyncio.to_thread(jobs.output, job_id, off, size)
+            out = await asyncio.to_thread(jobs.output, job_id, off, size, stream)
         except JobError as exc:
             raise ToolError(str(exc)) from None
         audit.write("job_output", "ok", job_id=job_id, offset=out["offset"], bytes=out["next_offset"] - out["offset"])
@@ -259,7 +339,10 @@ def main() -> None:
     log.info("nethunter-mcp %s on http://%s:%d/mcp, clients allowed from %s", __version__, cfg.host,
              cfg.port, ", ".join(str(n) for n in cfg.allow_cidrs))
     uvicorn.run(asgi_app(cfg), host=cfg.host, port=cfg.port, log_level="info",
-                proxy_headers=False, server_header=False, access_log=True)
+                proxy_headers=False, server_header=False, access_log=True,
+                # Without a limit, shutdown waits forever on a client's open connection, so a
+                # restart hangs while Claude Code is connected.
+                timeout_graceful_shutdown=5)
 
 
 if __name__ == "__main__":
