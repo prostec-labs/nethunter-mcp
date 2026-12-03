@@ -22,7 +22,8 @@ Agent ──HTTP, LAN only──▶ phone:8765 ──▶ NetGuard (client IP in 
 | Register with Claude Code | `scripts/connect-claude.sh` (Wi-Fi) or `scripts/connect-claude.sh --usb` |
 | Token to clipboard (other clients) | `scripts/copy-token.sh` |
 | New token | `scripts/rotate-token.sh`, then `scripts/connect-claude.sh` again |
-| Logs | `scripts/logs.sh server\|boot\|audit [lines]` |
+| Logs | `scripts/logs.sh server\|boot\|sshd\|audit [lines]` |
+| SSH into Kali | `ssh -p 8022 root@<phone wlan0 IP>` (key only), or `adb forward tcp:8022 tcp:8022` then port 8022 on `127.0.0.1` |
 | Run a script in Kali | `scripts/kali-run.sh <script.sh>` |
 
 Client settings: URL `http://<phone wlan0 IP>:8765/mcp`, transport Streamable HTTP, header
@@ -67,6 +68,24 @@ This server is a root shell. What guards it:
 - **Audit.** Every call goes to `/var/log/nethunter-mcp/audit.jsonl` (mode 600) with the full
   command and exit code, never the output. Rotated at 10 MB.
 
+## SSH
+
+Optional OpenSSH inside the chroot, on `SSH_PORT` (8022) when that is set in
+`/etc/nethunter-mcp.env`. The boot script runs it under its own supervisor (`supervise.sh sshd`),
+next to the MCP server.
+
+- **Config:** `scripts/phone/sshd_config`, standalone: Kali's `/etc/ssh/sshd_config`, which allows
+  root password login, is not read.
+- **Login:** root by key only (`/root/.ssh/authorized_keys`). Passwords are refused.
+- **Who may connect:** `AllowUsers` is built from `MCP_ALLOW_CIDRS` at start, so the same list
+  guards both services. IPv4 only.
+- **Apply a change** (port, CIDRs, `sshd_config`): `kill $(cat /var/lib/nethunter-mcp/run/sshd.pid)`
+  in the chroot; the supervisor starts it again within 2 s. Open sessions stay up.
+- **Turn it off:** remove `SSH_PORT`, then `kill $(cat /var/lib/nethunter-mcp/run/sshd.supervisor.pid)`.
+- **Reboot verified 2026-12-03:** `ssh nethunter` and the MCP endpoint both answered 52 s after `adb reboot`, with no unlock.
+- **Set up 2026-12-03:** the Mac logs in with `~/.ssh/id_ed25519_nethunter` (`ssh nethunter`, or
+  `ssh nethunter-usb` after `adb forward`).
+
 ## Files on the phone
 
 | Path | Contents |
@@ -75,7 +94,7 @@ This server is a root shell. What guards it:
 | `/data/local/tmp/nethunter-mcp-boot.log` | Its log |
 | chroot `/opt/nethunter-mcp/` | Code, `scripts/phone/`, `.venv` |
 | chroot `/etc/nethunter-mcp.env` | `MCP_TOKEN` + settings (see `.env.example`), mode 600 |
-| chroot `/var/log/nethunter-mcp/` | `server.log` (rotated at 5 MB), `audit.jsonl` |
+| chroot `/var/log/nethunter-mcp/` | `server.log`, `sshd.log` (rotated at 5 MB), `audit.jsonl` |
 | chroot `/var/lib/nethunter-mcp/` | `jobs/<id>/{meta.json,output.log,rc}`, `run/*.pid` |
 
 The chroot is `/data/local/nhsystem/kali-arm64` (`kalifs` symlink).
@@ -96,7 +115,7 @@ The chroot must be mounted for steps 2-3: open the NetHunter app once, or run
 KernelSU runs `/data/adb/service.d/nethunter-mcp.sh` at boot. It waits for `boot_completed`,
 mounts the chroot the way NetHunter's `bootkali_init` does (same mount points, so the NetHunter
 app sees the chroot as started), takes the `nethunter-mcp` wake lock, and starts
-`supervise.sh` inside the chroot. The supervisor restarts the server 2 s after it exits, backing
+`supervise.sh` inside the chroot (and a second one for `sshd` when `SSH_PORT` is set). The supervisor restarts the server 2 s after it exits, backing
 off to 60 s. It needs no unlock: `/data/local` and `/data/adb` are available before first unlock.
 
 - **Stopping the chroot in the NetHunter app** (`killkali`) kills the server and all jobs.

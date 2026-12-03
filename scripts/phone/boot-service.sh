@@ -45,14 +45,24 @@ say "chroot mounted at $MNT"
 echo nethunter-mcp > /sys/power/wake_lock 2>/dev/null
 
 RUN="$MNT/var/lib/nethunter-mcp/run"
-s="$(cat "$RUN/server.supervisor.pid" 2>/dev/null)"
-# Pid files survive a reboot: only read the cmdline if that pid exists now.
-cmd=""
-[ -n "$s" ] && [ -r "/proc/$s/cmdline" ] && cmd="$(tr '\0' ' ' < "/proc/$s/cmdline")"
-case "$cmd" in
-  *"supervise.sh server "*) say "supervisor already running (pid $s)"; exit 0 ;;
-esac
-$BB setsid $BB chroot "$MNT" /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-  HOME=/root LANG=C.UTF-8 /bin/bash $APP/scripts/phone/supervise.sh server $APP/scripts/phone/run-server.sh \
-  > /dev/null 2>&1 < /dev/null &
-say "supervisor launched"
+# launch <name> <command...>: start `supervise.sh <name> <command...>` in the chroot unless that
+# supervisor is already running.
+launch() {
+  name="$1"; shift
+  s="$(cat "$RUN/$name.supervisor.pid" 2>/dev/null)"
+  # Pid files survive a reboot: only read the cmdline if that pid exists now.
+  cmd=""
+  [ -n "$s" ] && [ -r "/proc/$s/cmdline" ] && cmd="$(tr '\0' ' ' < "/proc/$s/cmdline")"
+  case "$cmd" in
+    *"supervise.sh $name "*) say "$name supervisor already running (pid $s)"; return 0 ;;
+  esac
+  $BB setsid $BB chroot "$MNT" /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    HOME=/root LANG=C.UTF-8 /bin/bash $APP/scripts/phone/supervise.sh "$name" "$@" \
+    > /dev/null 2>&1 < /dev/null &
+  say "$name supervisor launched"
+}
+launch server $APP/scripts/phone/run-server.sh
+# OpenSSH is opt-in: SSH_PORT=<port> in the chroot's /etc/nethunter-mcp.env.
+if grep -q '^SSH_PORT=[0-9]' "$MNT/etc/nethunter-mcp.env" 2>/dev/null; then
+  launch sshd $APP/scripts/phone/run-sshd.sh
+fi

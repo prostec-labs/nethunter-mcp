@@ -1,0 +1,27 @@
+# OpenSSH for the Kali chroot, started by run-sshd.sh (which adds Port and AllowUsers from
+# /etc/nethunter-mcp.env). Standalone on purpose: Kali's own /etc/ssh/sshd_config allows root
+# password login, and is not read.
+AddressFamily inet
+HostKey /etc/ssh/ssh_host_ed25519_key
+HostKey /etc/ssh/ssh_host_ecdsa_key
+HostKey /etc/ssh/ssh_host_rsa_key
+
+# Root, by key only.
+PermitRootLogin prohibit-password
+PubkeyAuthentication yes
+AuthorizedKeysFile .ssh/authorized_keys
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+# PAM's pam_loginuid fails inside the chroot; with key-only login PAM adds nothing.
+UsePAM no
+MaxAuthTries 3
+LoginGraceTime 30
+
+X11Forwarding no
+PrintMotd no
+AcceptEnv LANG LC_* COLORTERM NO_COLOR
+ClientAliveInterval 30
+ClientAliveCountMax 4
+PidFile none
+Subsystem sftp internal-sftp
